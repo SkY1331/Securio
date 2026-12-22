@@ -19,7 +19,9 @@ Cœur cryptographique en **Rust**, interface **Tauri** (React).
   « Déchiffrer avec Securio » ; double-clic sur un `.encrypted` ; une seule fenêtre à la fois
 - 🗂️ **Plusieurs fichiers ou dossiers** : chiffrés séparément ou regroupés dans une archive
   chiffrée (dossiers et sous-dossiers), déchiffrement par lot
-- 👁️ **Aperçu sans trace** : images, textes et PDF déchiffrés en mémoire, jamais écrits sur le disque
+- 👁️ **Lecture seule par défaut** : images, textes et PDF s'affichent dans Securio, déchiffrés en
+  mémoire et jamais écrits sur le disque — y compris les fichiers d'une archive, sans l'extraire
+- 📵 **Captures d'écran bloquées** pendant la lecture (Windows, macOS)
 - 🎲 **Générateur de phrases de passe** en français (6 mots, 72 bits d'entropie)
 - 🧹 **Suppression de l'original** après chiffrement (vérification complète, écrasement, sans
   corbeille) ; **conversion** des anciens fichiers v1/v2 au format v3
@@ -57,8 +59,8 @@ Glissez-déposez des fichiers ou des dossiers (ou utilisez « Choisir des fichie
 | Un fichier ordinaire | Chiffrement vers `nom.encrypted` (emplacement au choix) |
 | Plusieurs fichiers | Chiffrement de chacun à côté de son original, **ou** archive chiffrée unique |
 | Dossier(s) | Archive chiffrée `Dossier.tar.encrypted` (sous-dossiers compris) |
-| Un `.encrypted` | Vérification de la clé, puis **Aperçu**, **Sauvegarder** ou, pour une archive, **Extraire dans un dossier** |
-| Plusieurs `.encrypted` | Déchiffrement de tous dans un dossier au choix (archives extraites) |
+| Un `.encrypted` | **Lecture** immédiate dans Securio ; pour une archive, liste des fichiers à lire un par un. Export en clair possible, après avertissement |
+| Plusieurs `.encrypted` | Export en clair de tous dans un dossier au choix (archives extraites), après avertissement |
 
 - **Clé** : saisissez-la deux fois, ou cliquez sur « Générer une phrase de passe ». Les clés trop
   faciles à deviner sont refusées. **Aucune récupération n'est possible en cas d'oubli.**
@@ -66,8 +68,12 @@ Glissez-déposez des fichiers ou des dossiers (ou utilisez « Choisir des fichie
   l'original est écrasé et supprimé définitivement (sans corbeille). Sur SSD ou clé USB, des
   traces peuvent subsister sur le support : seul un disque chiffré (BitLocker) l'exclut. Les
   dossiers d'origine ne sont jamais supprimés automatiquement.
-- **Aperçu** : images, textes (affichés bruts, jamais interprétés) et PDF jusqu'à 64 Mo, déchiffrés
-  uniquement en mémoire.
+- **Lecture** : images, textes (affichés bruts, jamais interprétés) et PDF jusqu'à 64 Mo, déchiffrés
+  uniquement en mémoire. Les autres types (Word, Excel, vidéo…) doivent être exportés.
+- **Limites de la lecture seule** : la copie de texte et l'impression restent possibles ; le blocage
+  des captures n'arrête ni une photo de l'écran ni un logiciel malveillant ; sous forte pression
+  mémoire, Windows peut écrire une partie de la mémoire dans son fichier d'échange (seul un disque
+  chiffré, BitLocker, l'exclut).
 - En cas d'erreur (clé incorrecte, fichier altéré, disque plein…), aucun fichier partiel n'est
   laissé ; si l'application est interrompue en plein travail, les temporaires sont supprimés au
   démarrage suivant.
@@ -151,10 +157,11 @@ Détails : [`crates/securio-core/src/v1.rs`](crates/securio-core/src/v1.rs).
 ## Sécurité
 
 - Toute la cryptographie est en Rust ([RustCrypto](https://github.com/RustCrypto)) ; l'interface
-  ne voit que des chemins de fichiers, sauf pour l'aperçu (contenu transmis en mémoire)
+  ne voit que des chemins de fichiers, sauf pour la lecture (contenu transmis en mémoire)
 - Clés, mots de passe et contenus déchiffrés effacés de la mémoire après usage (`zeroize`) ; la
   clé n'est plus conservée par l'interface une fois le fichier ouvert ; session effacée après
   5 minutes d'inactivité
+- Visionneuse sans enregistrement : téléchargements refusés, commandes « Enregistrer » retirées
 - Interface Tauri : CSP stricte, prototypes JavaScript gelés, permissions limitées aux boîtes de
   dialogue Ouvrir/Enregistrer, aucun accès réseau
 - Paramètres d'en-tête bornés (≤ 1 Gio, ≤ 10 passes) : un fichier forgé ne peut pas bloquer

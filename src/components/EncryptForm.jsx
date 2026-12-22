@@ -4,6 +4,8 @@ import ItemList from './ItemList';
 import KeyFields from './KeyFields';
 import { assertNewKey } from '../passwordStrength';
 import Preview from './Preview';
+import ArchiveBrowser from './ArchiveBrowser';
+import SessionGuard from './SessionGuard';
 import BatchResults from './BatchResults';
 import {
   ENCRYPTED_EXTENSION,
@@ -22,6 +24,7 @@ import {
   parentOf,
   pickFolder,
   pickSavePath,
+  releaseCaptureProtection,
   saveDecrypted,
   siblingPath,
   takePendingRequests,
@@ -34,6 +37,16 @@ const LEGACY_ALGORITHMS = [
   { value: 'aes-192-cbc', label: 'AES-192-CBC' },
   { value: 'aes-128-cbc', label: 'AES-128-CBC' },
 ];
+
+const endSession = () => closeSession().catch(() => {});
+
+const confirmClearExport = (what) =>
+  confirmDialog(
+    `${what} en clair sur le disque, lisible par toute personne ou tout programme ayant accès à ce dossier. ` +
+      'Une suppression ultérieure peut laisser des traces.\n\nPour simplement consulter le contenu, la lecture dans Securio suffit.\n\nExporter quand même ?'
+  );
+
+const canRead = (variant) => Boolean(previewKind(variant.name)) && variant.size <= PREVIEW_MAX;
 
 const isEncrypted = (item) => !item.isDir && item.inspection && item.inspection.format !== 'future';
 
@@ -60,6 +73,11 @@ function EncryptForm() {
   useEffect(() => {
     workDone.current = Boolean(opened || results || notice);
   }, [opened, results, notice]);
+
+  // Captures d'écran de nouveau permises une fois le contenu retiré de l'écran
+  useEffect(() => {
+    if (!opened) releaseCaptureProtection().catch(() => {});
+  }, [opened]);
 
   // ---------------------------------------------------------------- mode
   const hasDir = items.some((i) => i.isDir);
@@ -93,7 +111,7 @@ function EncryptForm() {
     const settled = await Promise.allSettled(paths.map((p) => inspectFile(p)));
     const added = settled.filter((s) => s.status === 'fulfilled').map((s) => s.value);
     const failures = settled.filter((s) => s.status === 'rejected').map((s, i) => `${paths[i]} : ${errorMessage(s.reason)}`);
-    await closeSession().catch(() => {});
+    await endSession();
     const replace = workDone.current;
     workDone.current = false;
     setItems((prev) => {
@@ -155,13 +173,13 @@ function EncryptForm() {
     };
   }, []);
 
-  const removeItem = (path) => {
-    closeSession().catch(() => {});
+  const removeItem = async (path) => {
+    await endSession();
     setItems((prev) => prev.filter((i) => i.path !== path));
     resetResults();
   };
-  const clearItems = () => {
-    closeSession().catch(() => {});
+  const clearItems = async () => {
+    await endSession();
     setItems([]);
     setForceEncrypt(false);
     resetResults();
@@ -255,13 +273,17 @@ function EncryptForm() {
       setOpened(null);
       setPreviewIndex(null);
       setConvert(null);
-      setOpened(await openEncrypted(items[0].path, key, legacyAlgorithm));
+      const result = await openEncrypted(items[0].path, key, legacyAlgorithm);
+      setOpened(result);
+      // Lecture immédiate : rien à exporter pour consulter le fichier
+      if (!result.isArchive && canRead(result.variants[0])) setPreviewIndex(0);
       setKey(''); // la clé n'est plus utile côté interface : le cœur Rust a ouvert la session
     });
 
   const decryptBatch = () =>
     run('Déchiffrement…', async () => {
       if (!key) throw new Error('Veuillez entrer une clé secrète.');
+      if (!(await confirmClearExport(`Les ${items.length} fichiers seront écrits`))) return;
       const dir = await pickFolder('Choisir où enregistrer les fichiers déchiffrés', await parentOf(items[0].path));
       if (!dir) return;
       const total = items.reduce((s, i) => s + i.size, 0);
@@ -282,17 +304,19 @@ function EncryptForm() {
   const saveVariant = (index) =>
     run('Déchiffrement…', async () => {
       const variant = opened.variants[index];
-      const output = await pickSavePath(await siblingPath(items[0].path, variant.name), 'Enregistrer le fichier déchiffré');
+      if (!(await confirmClearExport(`« ${variant.name} » sera écrit`))) return;
+      const output = await pickSavePath(await siblingPath(items[0].path, variant.name), 'Exporter le fichier en clair');
       if (!output) return;
       setProgress({ done: 0, total: variant.size, label: variant.name });
       await saveDecrypted(opened.session, index, output, (done) =>
         setProgress({ done, total: variant.size, label: variant.name })
       );
-      setNotice(`Fichier déchiffré enregistré : ${output}`);
+      setNotice(`Fichier exporté en clair : ${output}`);
     });
 
   const extract = () =>
     run('Extraction…', async () => {
+      if (!(await confirmClearExport('Tout le contenu de l’archive sera écrit'))) return;
       const parent = await pickFolder('Choisir où extraire le dossier', await parentOf(items[0].path));
       if (!parent) return;
       const total = opened.variants[0].size;
@@ -317,7 +341,7 @@ function EncryptForm() {
       setConvert(null);
       if (output === item.path) {
         const refreshed = await inspectFile(item.path);
-        await closeSession().catch(() => {});
+        await endSession();
         setOpened(null);
         setItems([refreshed]);
         setNotice(`Fichier converti au format v3 (Argon2id + AES-256-GCM) : ${output}`);
@@ -340,8 +364,8 @@ function EncryptForm() {
   const submitLabel = {
     encrypt: 'Chiffrer…',
     'encrypt-batch': effectiveGroup === 'archive' ? 'Créer l’archive chiffrée…' : `Chiffrer les ${items.length} fichiers`,
-    decrypt: 'Déchiffrer',
-    'decrypt-batch': `Déchiffrer les ${items.length} fichiers…`,
+    decrypt: 'Ouvrir en lecture',
+    'decrypt-batch': `Exporter les ${items.length} fichiers en clair…`,
   }[mode];
   const variant0 = opened?.variants[0];
   const legacyOpened = opened && (opened.format === 'v1' || opened.format === 'v2');
@@ -375,7 +399,9 @@ function EncryptForm() {
               <button
                 type="button"
                 className="mt-1 text-xs text-blue-600 underline"
-                onClick={() => {
+                disabled={!!busy}
+                onClick={async () => {
+                  await endSession();
                   setForceEncrypt((v) => !v);
                   resetResults();
                 }}
@@ -459,6 +485,12 @@ function EncryptForm() {
             </div>
           )}
 
+          {mode === 'decrypt-batch' && (
+            <p className="text-xs text-gray-600">
+              Pour lire un fichier sans l'exporter, ne gardez que lui dans la sélection.
+            </p>
+          )}
+
           {submitLabel && (
             <button
               type="submit"
@@ -500,6 +532,8 @@ function EncryptForm() {
                 </ul>
               )}
 
+              <SessionGuard session={opened.session} />
+
               {opened.isArchive ? (
                 <div className="flex flex-wrap justify-between items-center gap-2">
                   <div className="text-sm text-gray-700 break-all">
@@ -511,23 +545,22 @@ function EncryptForm() {
                       type="button"
                       disabled={!!busy}
                       onClick={extract}
-                      className="py-1 px-3 rounded-md bg-gray-700 text-white hover:bg-gray-800 disabled:opacity-50"
+                      className="py-1 px-2 text-xs text-gray-600 underline hover:text-gray-900 disabled:opacity-50"
                     >
-                      Extraire dans un dossier…
+                      Extraire en clair…
                     </button>
                     <button
                       type="button"
                       disabled={!!busy}
                       onClick={() => saveVariant(0)}
-                      className="py-1 px-3 rounded-md border border-gray-400 text-xs hover:bg-gray-100 disabled:opacity-50"
+                      className="py-1 px-2 text-xs text-gray-600 underline hover:text-gray-900 disabled:opacity-50"
                     >
-                      Enregistrer le .tar
+                      Exporter le .tar en clair…
                     </button>
                   </div>
                 </div>
               ) : (
                 opened.variants.map((v, i) => {
-                  const canPreview = previewKind(v.name) && v.size <= PREVIEW_MAX;
                   return (
                     <div key={v.label} className="flex flex-wrap justify-between items-center gap-2">
                       <div className="text-sm text-gray-700 break-all">
@@ -535,30 +568,30 @@ function EncryptForm() {
                         <div className="text-xs text-gray-500">
                           {i > 0 && `${v.label} · `}
                           {formatSize(v.size)}
+                          {!canRead(v) &&
+                            (previewKind(v.name)
+                              ? ' · trop volumineux pour être affiché (64 Mo maximum)'
+                              : ' · ce type de fichier ne peut pas être affiché dans Securio')}
                         </div>
                       </div>
                       <div className="flex gap-2">
-                        {canPreview && (
+                        {canRead(v) && (
                           <button
                             type="button"
                             disabled={!!busy}
                             onClick={() => setPreviewIndex(previewIndex === i ? null : i)}
-                            className="py-1 px-3 rounded-md border border-gray-400 text-xs hover:bg-gray-100"
+                            className="py-1 px-3 rounded-md bg-gray-700 text-white text-sm hover:bg-gray-800 disabled:opacity-50"
                           >
-                            {previewIndex === i ? 'Masquer l’aperçu' : 'Aperçu'}
+                            {previewIndex === i ? 'Masquer' : 'Lire'}
                           </button>
                         )}
                         <button
                           type="button"
                           disabled={!!busy}
                           onClick={() => saveVariant(i)}
-                          className={`py-1 px-3 rounded-md disabled:opacity-50 ${
-                            i === 0
-                              ? 'bg-gray-700 text-white hover:bg-gray-800'
-                              : 'border border-gray-400 text-xs hover:bg-gray-100'
-                          }`}
+                          className="py-1 px-2 text-xs text-gray-600 underline hover:text-gray-900 disabled:opacity-50"
                         >
-                          {i === 0 ? 'Sauvegarder' : 'Sauvegarder cette version'}
+                          Exporter en clair…
                         </button>
                       </div>
                     </div>
@@ -566,8 +599,11 @@ function EncryptForm() {
                 })
               )}
 
+              {opened.isArchive && <ArchiveBrowser key={opened.session} session={opened.session} />}
+
               {previewIndex !== null && opened.variants[previewIndex] && (
                 <Preview
+                  key={`${opened.session}-${previewIndex}`}
                   session={opened.session}
                   variant={previewIndex}
                   name={opened.variants[previewIndex].name}

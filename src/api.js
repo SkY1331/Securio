@@ -34,8 +34,20 @@ export const saveDecrypted = (session, variant, output, onProgress) =>
 export const extractArchive = (session, parent, onProgress) =>
   invoke('extract_archive', { session, parent, onProgress: channel(onProgress) });
 
-/** @returns {Promise<ArrayBuffer>} contenu déchiffré, en mémoire uniquement */
-export const previewContent = (session, variant) => invoke('preview', { session, variant });
+/**
+ * @param {number} [entry] fichier d'une archive (index donné par listArchive)
+ * @returns {Promise<ArrayBuffer>} contenu déchiffré, en mémoire uniquement
+ */
+export const previewContent = (session, variant, entry) => invoke('preview', { session, variant, entry });
+
+/** @returns {Promise<{files: {index:number, path:string, size:number}[], skipped:number, truncated:boolean}>} */
+export const listArchive = (session) => invoke('list_archive', { session });
+
+/** Repousse l'effacement automatique de la session (activité de l'utilisateur). */
+export const touchSession = (session) => invoke('touch_session', { session });
+
+/** À appeler quand plus aucun contenu déchiffré n'est affiché. */
+export const releaseCaptureProtection = () => invoke('release_capture_protection');
 
 export const convertToV3 = (session, variant, output, password) =>
   invoke('convert_to_v3', { session, variant, output, password });

@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.3.0] - 2026-12-22
+
+### Ajouté
+- **Lecture sans extraction des archives chiffrées** : le contenu d'un dossier chiffré est listé
+  (avec filtre) et chaque image, texte ou PDF (≤ 64 Mo) se lit dans Securio, déchiffré uniquement
+  en mémoire. Seuls les segments utiles sont déchiffrés et authentifiés, quelle que soit la taille
+  de l'archive
+- **Captures d'écran bloquées** (Windows, macOS) tant qu'un fichier est ouvert : la fenêtre
+  n'apparaît ni dans les captures ni dans les partages d'écran
+- Avertissement une minute avant l'effacement automatique du contenu ; la lecture (souris, clavier,
+  défilement) prolonge la session
+
+### Modifié
+- **Lecture par défaut** : « Ouvrir en lecture » affiche directement le fichier. L'enregistrement
+  devient « Exporter en clair… », secondaire et précédé d'un avertissement, comme l'extraction
+  d'archive et le déchiffrement par lot
+
+### Sécurité
+- La visionneuse n'offre plus aucun enregistrement : boutons « Enregistrer » du lecteur PDF et
+  commandes « Enregistrer sous » retirés, téléchargements refusés
+
+Le format de fichier (v3) ne change pas.
+
 ## [2.2.1] - 2026-11-24
 
 ### Modifié

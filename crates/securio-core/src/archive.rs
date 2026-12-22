@@ -10,11 +10,12 @@
 //! - La taille exacte de l'archive est calculée à l'avance (passe « à blanc ») :
 //!   le format v3 l'enregistre dans ses métadonnées chiffrées.
 
-use crate::{sanitize_file_name, Result};
+use crate::{sanitize_file_name, Error, Result};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use zeroize::Zeroizing;
 
 pub const MIME: &str = "application/x-tar";
 pub const EXTENSION: &str = ".tar";
@@ -272,6 +273,82 @@ pub fn extract<R: Read>(r: R, dest: &Path) -> Result<Summary> {
     Ok(summary)
 }
 
+/// Nombre maximal de fichiers listés (une archive forgée ne doit pas saturer l'interface).
+pub const MAX_LISTED: usize = 20_000;
+
+/// Fichier lisible d'une archive, tel que présenté à l'utilisateur.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ListedFile {
+    /// Position dans l'archive, à passer à [`read_file`].
+    pub index: usize,
+    /// Chemin nettoyé (séparateurs `/`).
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Listing {
+    pub files: Vec<ListedFile>,
+    /// Liens, fichiers spéciaux et chemins refusés, comme à l'extraction.
+    pub skipped: u64,
+    /// Liste limitée à [`MAX_LISTED`] fichiers.
+    pub truncated: bool,
+}
+
+fn is_file(kind: tar::EntryType) -> bool {
+    matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous)
+}
+
+/// Liste les fichiers d'une archive sans rien écrire sur le disque.
+pub fn list<R: Read + Seek>(r: R) -> Result<Listing> {
+    let mut archive = tar::Archive::new(r);
+    let mut out = Listing::default();
+    for (index, entry) in archive.entries_with_seek()?.enumerate() {
+        let entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::Directory {
+            continue;
+        }
+        match safe_relative(&entry.path()?) {
+            Some(rel) if is_file(kind) => {
+                if out.files.len() == MAX_LISTED {
+                    out.truncated = true;
+                    break;
+                }
+                let parts: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
+                out.files.push(ListedFile {
+                    index,
+                    path: parts.join("/"),
+                    size: entry.size(),
+                });
+            }
+            _ => out.skipped += 1,
+        }
+    }
+    Ok(out)
+}
+
+/// Lit en mémoire le fichier `index` d'une archive (voir [`list`]), dans la limite
+/// de `max` octets.
+pub fn read_file<R: Read + Seek>(r: R, index: usize, max: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let mut archive = tar::Archive::new(r);
+    let mut entry = archive
+        .entries_with_seek()?
+        .nth(index)
+        .ok_or_else(|| Error::Invalid("fichier absent de l'archive".into()))??;
+    if !is_file(entry.header().entry_type()) {
+        return Err(Error::Invalid("cet élément n'est pas un fichier".into()));
+    }
+    let size = entry.size();
+    if size > max {
+        return Err(Error::Invalid("fichier trop volumineux".into()));
+    }
+    // Capacité exacte : pas de réallocation qui laisserait des copies en mémoire
+    let mut out = Zeroizing::new(vec![0u8; size as usize]);
+    entry.read_exact(&mut out)?;
+    Ok(out)
+}
+
 /// Nom d'archive proposé pour une sélection (« Dossier.tar », « 3 éléments.tar »).
 pub fn default_name(inputs: &[PathBuf]) -> String {
     match inputs {
@@ -388,6 +465,15 @@ mod tests {
         add(b"lien", tar::EntryType::Symlink, b"", Some("/etc/passwd"));
         add(b"ok/fichier.txt", tar::EntryType::Regular, b"ok", None);
         let data = b.into_inner().unwrap();
+
+        let listing = list(io::Cursor::new(&data)).unwrap();
+        assert_eq!(listing.skipped, 3);
+        assert_eq!(listing.files.len(), 1);
+        assert_eq!(listing.files[0].path, "ok/fichier.txt");
+        let read = |i| read_file(io::Cursor::new(&data), i, 1024);
+        assert_eq!(&read(listing.files[0].index).unwrap()[..], b"ok");
+        assert!(read(2).is_err(), "un lien n'est pas lisible");
+        assert!(read(99).is_err());
 
         let s = extract(&data[..], &dest).unwrap();
         assert_eq!(s.files, 1);
