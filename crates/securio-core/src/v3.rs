@@ -32,7 +32,7 @@ use crate::{Error, Metadata, Result};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use serde::Serialize;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const VERSION: u8 = 3;
@@ -422,5 +422,113 @@ impl Opened {
         }
         output.flush()?;
         Ok(written)
+    }
+}
+
+impl Opened {
+    /// Lecteur à accès direct sur les données déchiffrées : seuls les segments
+    /// demandés sont déchiffrés, en mémoire. `input` est le fichier chiffré complet.
+    pub fn reader<R: Read + Seek>(&self, mut input: R) -> Result<PlainReader<'_, R>> {
+        let chunk = self.header.chunk_size as u64;
+        let size = self.meta.size;
+        let segments = size.div_ceil(chunk).max(1);
+        // La taille annoncée est authentifiée : elle doit correspondre exactement à la
+        // longueur du fichier, sinon il a été tronqué ou complété.
+        let expected =
+            self.header.data_offset() as u128 + size as u128 + segments as u128 * TAG_LEN as u128;
+        if segments > u32::MAX as u64 || input.seek(SeekFrom::End(0))? as u128 != expected {
+            return Err(Error::Corrupted("taille incohérente".into()));
+        }
+        Ok(PlainReader {
+            opened: self,
+            cipher: Aes256Gcm::new_from_slice(self.key.as_ref()).expect("clé de 32 octets"),
+            input,
+            segments,
+            pos: 0,
+            current: None,
+            plain: Zeroizing::new(Vec::new()),
+        })
+    }
+}
+
+/// Voir [`Opened::reader`]. Un seul segment en clair est conservé à la fois ; il est
+/// effacé de la mémoire quand un autre est lu et à la destruction du lecteur.
+pub struct PlainReader<'a, R> {
+    opened: &'a Opened,
+    cipher: Aes256Gcm,
+    input: R,
+    segments: u64,
+    pos: u64,
+    current: Option<u64>,
+    plain: Zeroizing<Vec<u8>>,
+}
+
+impl<R: Read + Seek> PlainReader<'_, R> {
+    /// Déchiffre et authentifie le segment `index` (à partir de 0).
+    fn load(&mut self, index: u64) -> Result<()> {
+        if self.current == Some(index) {
+            return Ok(());
+        }
+        self.current = None;
+        let header = &self.opened.header;
+        let chunk = header.chunk_size as u64;
+        let last = index + 1 == self.segments;
+        let len = if last {
+            self.opened.meta.size - index * chunk
+        } else {
+            chunk
+        };
+        let mut ct = vec![0u8; len as usize + TAG_LEN];
+        self.input.seek(SeekFrom::Start(
+            header.data_offset() + index * (chunk + TAG_LEN as u64),
+        ))?;
+        if read_full(&mut self.input, &mut ct)? < ct.len() {
+            return Err(Error::Corrupted("fichier tronqué".into()));
+        }
+        let counter = index as u32 + 1; // le segment 0 du format contient les métadonnées
+        self.plain = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    &Nonce::from(nonce(&header.nonce_prefix, counter, last)),
+                    Payload {
+                        msg: &ct,
+                        aad: &header.raw,
+                    },
+                )
+                .map_err(|_| {
+                    Error::Corrupted(format!(
+                        "segment n° {counter} invalide (fichier altéré ou tronqué)"
+                    ))
+                })?,
+        );
+        self.current = Some(index);
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek> Read for PlainReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.opened.meta.size {
+            return Ok(0);
+        }
+        let chunk = self.opened.header.chunk_size as u64;
+        self.load(self.pos / chunk).map_err(std::io::Error::other)?;
+        let available = &self.plain[(self.pos % chunk) as usize..];
+        let n = available.len().min(buf.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for PlainReader<'_, R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => self.opened.meta.size.checked_add_signed(d),
+        };
+        self.pos = target.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
     }
 }

@@ -22,3 +22,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.4"
 zeroize = "1"
+
+# Mêmes versions que celles de Tauri (wry) : réglages du lecteur PDF de WebView2
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"

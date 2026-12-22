@@ -1,8 +1,8 @@
 //! Format v3 : aller-retour, intégrité, troncature, réorganisation.
 
 use securio_core::v3::{self, Params};
-use securio_core::{Error, Metadata};
-use std::io::Cursor;
+use securio_core::{archive, Error, Metadata};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 const FAST: Params = Params {
     m_cost_kib: 64,
@@ -226,4 +226,93 @@ fn progress_is_reported() {
     .unwrap();
     assert_eq!(seen.last(), Some(&5000));
     assert!(seen.len() >= 5);
+}
+
+// ---------------------------------------------------------------- lecture directe
+
+#[test]
+fn random_access_matches_full_decryption() {
+    for n in [0, 1, 1023, 1024, 1025, 2048, 5000] {
+        let d = data(n);
+        let f = enc(&d, "clé", &FAST);
+        let opened = v3::open(&mut Cursor::new(&f), "clé").unwrap();
+        let mut r = opened.reader(Cursor::new(&f)).unwrap();
+        let mut all = Vec::new();
+        r.read_to_end(&mut all).unwrap();
+        assert_eq!(all, d, "taille {n}");
+        // retours en arrière et lectures à cheval sur deux segments
+        for start in [n.saturating_sub(3), n / 2, 0, n + 10] {
+            r.seek(SeekFrom::Start(start as u64)).unwrap();
+            let mut part = Vec::new();
+            r.by_ref().take(1500).read_to_end(&mut part).unwrap();
+            let from = start.min(n);
+            assert_eq!(part, d[from..(from + 1500).min(n)]);
+        }
+        assert!(r.seek(SeekFrom::Current(-1_000_000)).is_err());
+    }
+}
+
+#[test]
+fn random_access_detects_tampering() {
+    let f = enc(&data(5000), "clé", &FAST);
+    let opened = v3::open(&mut Cursor::new(&f), "clé").unwrap();
+    let seg = 1024 + 16;
+    let base = opened.header.data_offset() as usize;
+
+    // troncature (même à la frontière d'un segment) et ajout
+    assert!(opened.reader(Cursor::new(&f[..base + seg])).is_err());
+    assert!(opened.reader(Cursor::new(&f[..f.len() - 1])).is_err());
+    let mut longer = f.clone();
+    longer.push(0);
+    assert!(opened.reader(Cursor::new(&longer)).is_err());
+
+    let read = |bytes: &[u8], at: u64| {
+        let mut r = opened.reader(Cursor::new(bytes)).unwrap();
+        r.seek(SeekFrom::Start(at)).unwrap();
+        r.read_exact(&mut [0u8; 10])
+    };
+    // octet modifié : seul le segment touché est refusé
+    let mut bad = f.clone();
+    bad[base + seg + 5] ^= 1;
+    assert!(read(&bad, 0).is_ok());
+    assert!(read(&bad, 1024).is_err());
+    // segments échangés
+    let mut swapped = f.clone();
+    swapped[base..base + seg].copy_from_slice(&f[base + seg..base + 2 * seg]);
+    swapped[base + seg..base + 2 * seg].copy_from_slice(&f[base..base + seg]);
+    assert!(read(&swapped, 0).is_err());
+}
+
+#[test]
+fn encrypted_archive_is_readable_without_extraction() {
+    let root = std::env::temp_dir().join(format!("securio-lecture-{}", std::process::id()));
+    let src = root.join("Dossier été");
+    std::fs::create_dir_all(src.join("sous/vide")).unwrap();
+    let long = format!("{}.txt", "x".repeat(150));
+    std::fs::write(src.join("a.txt"), b"bonjour").unwrap();
+    std::fs::write(src.join("rien.txt"), b"").unwrap();
+    std::fs::write(src.join("sous/b.bin"), data(9000)).unwrap();
+    std::fs::write(src.join(&long), b"long").unwrap();
+    let (entries, _) = archive::collect(&[src]).unwrap();
+    let mut tar = Vec::new();
+    archive::write_archive(&entries, &mut tar).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let f = enc(&tar, "clé", &FAST);
+    let opened = v3::open(&mut Cursor::new(&f), "clé").unwrap();
+    let listing = archive::list(opened.reader(Cursor::new(&f)).unwrap()).unwrap();
+    assert_eq!((listing.skipped, listing.truncated), (0, false));
+    let get = |path: &str, max| {
+        let e = listing.files.iter().find(|e| e.path == path).unwrap();
+        archive::read_file(opened.reader(Cursor::new(&f)).unwrap(), e.index, max)
+    };
+    assert_eq!(listing.files.len(), 4);
+    assert_eq!(&get("Dossier été/a.txt", 100).unwrap()[..], b"bonjour");
+    assert_eq!(&get("Dossier été/rien.txt", 100).unwrap()[..], b"");
+    assert_eq!(get("Dossier été/sous/b.bin", 9000).unwrap()[..], data(9000));
+    assert!(get("Dossier été/sous/b.bin", 8999).is_err());
+    assert_eq!(
+        &get(&format!("Dossier été/{long}"), 100).unwrap()[..],
+        b"long"
+    );
 }

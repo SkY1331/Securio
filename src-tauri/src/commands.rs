@@ -16,13 +16,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, Response};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use zeroize::Zeroizing;
 
 /// Taille maximale d'un fichier v1/v2 (déchiffrés en mémoire).
 const MAX_LEGACY_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 /// Taille maximale d'un aperçu (le contenu est transmis à l'interface en mémoire).
 const MAX_PREVIEW_SIZE: u64 = 64 * 1024 * 1024;
+const NOT_ARCHIVE: &str = "Ce fichier n'est pas une archive Securio.";
 
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> CmdResult<T> + Send + 'static,
@@ -487,6 +488,7 @@ fn open_session(
 /// v3 : seules les métadonnées le sont (le contenu l'est en flux à l'enregistrement).
 #[tauri::command]
 pub async fn open_encrypted(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     path: String,
     password: String,
@@ -497,11 +499,17 @@ pub async fn open_encrypted(
     let (session, summary) =
         blocking(move || open_session(Path::new(&path), &password, algorithm)).await?;
     let id = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    *state.session.lock().map_err(err)? = Some(SessionSlot {
-        id,
-        session: Arc::new(session),
-        last_used: Instant::now(),
-    });
+    {
+        let mut slot = state.session.lock().map_err(err)?;
+        // Avant que l'interface ne puisse afficher quoi que ce soit : la fenêtre
+        // n'apparaît plus dans les captures et partages d'écran (Windows, macOS).
+        window.set_content_protected(true).map_err(err)?;
+        *slot = Some(SessionSlot {
+            id,
+            session: Arc::new(session),
+            last_used: Instant::now(),
+        });
+    }
     Ok(OpenedSummary {
         session: id,
         ..summary
@@ -629,44 +637,76 @@ pub async fn extract_archive(
                     summary,
                 })
             }
-            _ => Err("Ce fichier n'est pas une archive Securio.".into()),
+            _ => Err(NOT_ARCHIVE.into()),
         }
     })
     .await
 }
 
-/// Contenu déchiffré, en mémoire, pour l'aperçu (jamais écrit sur le disque).
+const TOO_LARGE: &str =
+    "Fichier trop volumineux pour être affiché (64 Mo maximum) : exportez-le pour l'ouvrir.";
+
+/// Contenu en clair d'une version, ou du fichier `entry` si c'est une archive.
+fn read_content(session: &Session, variant: usize, entry: Option<usize>) -> CmdResult<Vec<u8>> {
+    match (session, entry) {
+        (Session::InMemory(d), None) => {
+            let v = d.variants.get(variant).ok_or("Version inconnue.")?;
+            if v.content.len() as u64 > MAX_PREVIEW_SIZE {
+                return Err(TOO_LARGE.into());
+            }
+            Ok(v.content.to_vec())
+        }
+        (Session::V3 { path, opened }, None) => {
+            if opened.meta.size > MAX_PREVIEW_SIZE {
+                return Err(TOO_LARGE.into());
+            }
+            let mut file = File::open(path).map_err(err)?;
+            file.seek(SeekFrom::Start(opened.header.data_offset()))
+                .map_err(err)?;
+            let mut out = Vec::with_capacity(opened.meta.size as usize);
+            opened.decrypt_to(file, &mut out, |_| {}).map_err(err)?;
+            Ok(out)
+        }
+        (Session::V3 { path, opened }, Some(index)) if opened.meta.mime == archive::MIME => {
+            let file = File::open(path).map_err(err)?;
+            let reader = opened.reader(file).map_err(err)?;
+            let mut content = archive::read_file(reader, index, MAX_PREVIEW_SIZE).map_err(err)?;
+            Ok(std::mem::take(&mut *content))
+        }
+        _ => Err(NOT_ARCHIVE.into()),
+    }
+}
+
+/// Contenu déchiffré, en mémoire, pour la lecture (jamais écrit sur le disque).
 #[tauri::command]
 pub async fn preview(
     state: State<'_, AppState>,
     session: u64,
     variant: usize,
+    entry: Option<usize>,
 ) -> CmdResult<Response> {
     let current = current_session(&state, session)?;
-    blocking(move || {
-        let bytes = match &*current {
-            Session::InMemory(d) => {
-                let v = d.variants.get(variant).ok_or("Version inconnue.")?;
-                if v.content.len() as u64 > MAX_PREVIEW_SIZE {
-                    return Err("Fichier trop volumineux pour l'aperçu (64 Mo maximum).".into());
-                }
-                v.content.to_vec()
-            }
-            Session::V3 { path, opened } => {
-                if opened.meta.size > MAX_PREVIEW_SIZE {
-                    return Err("Fichier trop volumineux pour l'aperçu (64 Mo maximum).".into());
-                }
-                let mut file = File::open(path).map_err(err)?;
-                file.seek(SeekFrom::Start(opened.header.data_offset()))
-                    .map_err(err)?;
-                let mut out = Vec::with_capacity(opened.meta.size as usize);
-                opened.decrypt_to(file, &mut out, |_| {}).map_err(err)?;
-                out
-            }
-        };
-        Ok(Response::new(bytes))
+    blocking(move || read_content(&current, variant, entry).map(Response::new)).await
+}
+
+/// Liste les fichiers de l'archive de la session courante, sans rien extraire.
+#[tauri::command]
+pub async fn list_archive(state: State<'_, AppState>, session: u64) -> CmdResult<archive::Listing> {
+    let current = current_session(&state, session)?;
+    blocking(move || match &*current {
+        Session::V3 { path, opened } if opened.meta.mime == archive::MIME => {
+            let file = File::open(path).map_err(err)?;
+            archive::list(opened.reader(file).map_err(err)?).map_err(err)
+        }
+        _ => Err(NOT_ARCHIVE.into()),
     })
     .await
+}
+
+/// Signale une activité de l'utilisateur : repousse l'effacement de la session.
+#[tauri::command]
+pub fn touch_session(state: State<'_, AppState>, session: u64) -> CmdResult<()> {
+    current_session(&state, session).map(|_| ())
 }
 
 /// Convertit un fichier v1/v2 ouvert au format v3 (avec une clé éventuellement nouvelle).
@@ -714,6 +754,20 @@ pub async fn convert_to_v3(
 #[tauri::command]
 pub fn close_session(state: State<'_, AppState>) -> CmdResult<()> {
     state.session.lock().map_err(err)?.take();
+    Ok(())
+}
+
+/// Autorise de nouveau les captures d'écran. Appelée par l'interface une fois le
+/// contenu retiré de l'écran ; sans effet si une session est encore ouverte.
+#[tauri::command]
+pub async fn release_capture_protection(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> CmdResult<()> {
+    let slot = state.session.lock().map_err(err)?;
+    if slot.is_none() {
+        window.set_content_protected(false).map_err(err)?;
+    }
     Ok(())
 }
 
@@ -829,4 +883,48 @@ pub fn generate_passphrase(words: usize) -> CmdResult<String> {
 #[tauri::command]
 pub fn take_pending_requests(state: State<'_, AppState>) -> CmdResult<Vec<OpenRequest>> {
     Ok(std::mem::take(&mut *state.pending.lock().map_err(err)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_files_are_read_from_the_session() {
+        let root = std::env::temp_dir().join(format!("securio-session-{}", std::process::id()));
+        let src = root.join("Dossier");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("note.txt"), b"secret").unwrap();
+        let (entries, _) = archive::collect(&[src]).unwrap();
+        let mut tar = Vec::new();
+        archive::write_archive(&entries, &mut tar).unwrap();
+        let write = |name: &str, mime: &str| {
+            let meta = core::Metadata {
+                name: name.into(),
+                mime: mime.into(),
+                size: tar.len() as u64,
+            };
+            let params = v3::Params {
+                m_cost_kib: 64,
+                t_cost: 1,
+                p_cost: 1,
+                chunk_size: 1024,
+            };
+            let path = root.join(format!("{name}.encrypted"));
+            let out = File::create(&path).unwrap();
+            v3::encrypt(&tar[..], out, "clé", &meta, &params, |_| {}).unwrap();
+            path
+        };
+
+        let (session, summary) = open_session(&write("d.tar", archive::MIME), "clé", None).unwrap();
+        assert!(summary.is_archive);
+        assert_eq!(read_content(&session, 0, Some(1)).unwrap(), b"secret");
+        assert!(read_content(&session, 0, Some(0)).is_err(), "dossier");
+
+        // un fichier ordinaire n'est jamais interprété comme une archive
+        let (session, _) = open_session(&write("d.bin", "x/y"), "clé", None).unwrap();
+        assert_eq!(read_content(&session, 0, Some(1)).unwrap_err(), NOT_ARCHIVE);
+        assert_eq!(read_content(&session, 0, None).unwrap(), tar);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

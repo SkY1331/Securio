@@ -1,7 +1,7 @@
 {
   "name": "securio",
   "private": true,
-  "version": "2.2.1",
+  "version": "2.3.0",
   "type": "module",
   "description": "Une application sécurisée pour chiffrer et déchiffrer vos fichiers sensibles",
   "author": "SkY1331",

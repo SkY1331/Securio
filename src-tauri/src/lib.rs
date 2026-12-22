@@ -5,6 +5,8 @@
 
 mod commands;
 mod files;
+#[cfg(windows)]
+mod viewer;
 
 use files::TempJournal;
 use securio_core as core;
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindowBuilder};
 
 /// Durée d'inactivité après laquelle le contenu déchiffré (v1/v2) ou la clé (v3)
 /// sont effacés de la mémoire.
@@ -110,6 +112,22 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .setup(|app| {
+            // Fenêtre créée ici (et non par la configuration) pour refuser tout
+            // téléchargement : la visionneuse ne doit pas pouvoir écrire un contenu
+            // déchiffré sur le disque (« Enregistrer l'image », bouton du lecteur PDF…).
+            let config = app.config().app.windows[0].clone();
+            let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .on_download(|_, _| false)
+                .build()?;
+            #[cfg(windows)]
+            window.with_webview(|webview| {
+                if let Err(e) = viewer::forbid_saving(&webview) {
+                    eprintln!("Securio : réglages du lecteur PDF indisponibles ({e}).");
+                }
+            })?;
+            #[cfg(not(windows))]
+            let _ = window;
+
             // Nettoyage des temporaires d'une exécution interrompue
             if let Ok(dir) = app.path().app_local_data_dir() {
                 let removed = app
@@ -151,6 +169,9 @@ pub fn run() {
             commands::save_decrypted,
             commands::extract_archive,
             commands::preview,
+            commands::list_archive,
+            commands::touch_session,
+            commands::release_capture_protection,
             commands::convert_to_v3,
             commands::close_session,
             commands::decrypt_many,

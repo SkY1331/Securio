@@ -12,7 +12,7 @@ const ext = (name) => (name.includes('.') ? name.split('.').pop().toLowerCase() 
 const IMAGE = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif' };
 const TEXT = ['txt', 'text', 'md', 'markdown', 'csv', 'tsv', 'log', 'json', 'xml', 'yml', 'yaml', 'ini', 'conf', 'cfg', 'toml', 'html', 'htm', 'css', 'js', 'svg', 'srt', 'vcf', 'ics'];
 
-/** Type d'aperçu possible pour un nom de fichier : 'image' | 'text' | 'pdf' | null. */
+/** Type d'affichage possible pour un nom de fichier : 'image' | 'text' | 'pdf' | null. */
 export function previewKind(name) {
   const e = ext(name);
   if (IMAGE[e]) return 'image';
