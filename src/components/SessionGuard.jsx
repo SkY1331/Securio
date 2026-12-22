@@ -3,10 +3,10 @@ import { touchSession } from '../api';
 
 const WARN_AFTER = 4 * 60_000; // le cœur Rust efface la session après 5 min
 const TOUCH_EVERY = 30_000;
-const EVENTS = ['pointermove', 'pointerdown', 'keydown', 'wheel', 'scroll'];
+const EVENTS = ['pointermove', 'pointerdown', 'keydown', 'wheel'];
 
 /**
- * Prolonge la session tant que l'utilisateur lit (souris, clavier, défilement) et
+ * Prolonge la session tant que l'utilisateur lit (souris, clavier, molette) et
  * prévient avant l'effacement. L'activité à l'intérieur du lecteur PDF n'est pas
  * visible d'ici : l'avertissement permet alors de poursuivre.
  */
@@ -16,7 +16,16 @@ function SessionGuard({ session }) {
   useEffect(() => {
     let last = Date.now();
     let touched = last;
-    const onActivity = () => {
+    let position = null;
+    const onActivity = (e) => {
+      // Le moteur web émet aussi des « pointermove » sans mouvement réel, quand la page
+      // bouge sous un curseur immobile (par exemple à l'apparition de l'avertissement).
+      if (e.type === 'pointermove') {
+        const now = `${e.screenX},${e.screenY}`;
+        const still = position === null || position === now;
+        position = now;
+        if (still) return;
+      }
       last = Date.now();
       setIdle(false);
       if (last - touched > TOUCH_EVERY) {
