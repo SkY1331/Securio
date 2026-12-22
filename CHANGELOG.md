@@ -10,7 +10,7 @@
 - **Captures d'écran bloquées** (Windows, macOS) tant qu'un fichier est ouvert : la fenêtre
   n'apparaît ni dans les captures ni dans les partages d'écran
 - Avertissement une minute avant l'effacement automatique du contenu ; la lecture (souris, clavier,
-  défilement) prolonge la session
+  molette) prolonge la session
 
 ### Modifié
 - **Lecture par défaut** : « Ouvrir en lecture » affiche directement le fichier. L'enregistrement
